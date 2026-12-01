@@ -114,7 +114,16 @@ await runBars({
       if (fill.client_id.startsWith('c')) {
         coreQty += qty;
       } else if (fill.client_id.startsWith('s')) {
-        satLots.push({ qty, px: price, seq: fill.fill_bar });
+        // The lot's buy bar is this batch's seq: the harness reports a
+        // fill in the batch of the bar at whose open it filled, so
+        // batch.seq IS the fill bar's index. Do NOT use fill.fill_bar
+        // here: the protocol carries it as a BarTime (the bar's close
+        // timestamp in ms, ~1.8e12), so batch.seq - fill.fill_bar would
+        // be hugely negative and the hold-age check below would never
+        // fire — that is exactly how the first version of this bot
+        // stalled in the real harness while the local replay (which fed
+        // fill_bar as the bar index) showed the exit working.
+        satLots.push({ qty, px: price, seq: batch.seq });
       } else if (fill.client_id.startsWith('x')) {
         // A satellite sell: consume the oldest lots first.
         let left = qty;
