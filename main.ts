@@ -145,7 +145,7 @@ await runBars({
     let sold = false;
     if (closes.length >= LOOKBACK_BARS && satQty > 0n && satVal >= SAT_MIN_SELL_QUOTE) {
       const vwap = satQty > 0n ? satCost / satQty : 0n;
-      if (vwap > 0n && close * 1000n >= vwap * BigInt(1000 + SELL_BPS)) {
+      if (vwap > 0n && close * 10_000n >= vwap * BigInt(10_000 + SELL_BPS)) {
         const want = qtyForNotional(state, SAT_LOT_QUOTE, close);
         const qty = want < satQty ? want : satQty;
         if (qty > 0n && state.value(SYMBOL, qty, close) >= 100_000_000n) {
@@ -164,7 +164,7 @@ await runBars({
     if (!sold && closes.length >= LOOKBACK_BARS && satVal < SAT_CAP_QUOTE && cash >= 100_000_000n) {
       let hi = closes[0] as bigint;
       for (const c of closes) if (c > hi) hi = c;
-      if (close * 1000n <= hi * BigInt(1000 - DIP_BPS)) {
+      if (close * 10_000n <= hi * BigInt(10_000 - DIP_BPS)) {
         let amt = SAT_LOT_QUOTE;
         if (cash < amt) amt = cash;
         if (amt >= 100_000_000n) {
