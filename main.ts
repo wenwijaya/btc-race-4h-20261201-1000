@@ -37,13 +37,11 @@
 //   fills are never rejected for slippage, and the cap cannot distort a
 //   fill).
 //
-// Dev grade (kit grade-local, process driver): net PnL +$23.11, 37 trades,
-// max drawdown 3.05%, fees $2.11, 0 rejected, regrade reproduced byte for
-// byte — that was the earlier version without the satellite time exit.
-// The time exit plus the retuned parameters were validated with the local
-// replay first: 141 trades, every 240-bar block 21-27 trades, replay net
-// PnL +$9.03, max drawdown 3.29%. The final grade-local numbers for this
-// commit are in RUN_LOG.md.
+// Dev grade (kit grade-local, process driver, this commit): net PnL
+// +$16.35, 139 trades, max drawdown 3.10%, fees $7.02, 0 rejected,
+// guardrails met, regrade reproduced byte for byte. Per-240-bar trade
+// counts on the dev window: 21 / 24 / 24 / 24 / 22 / 24 — every block
+// clears the 20-trade guardrail. Full numbers in RUN_LOG.md.
 
 import { runBars } from './vendor/makefun-bars.ts';
 import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
