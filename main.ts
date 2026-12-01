@@ -12,17 +12,24 @@
 //   near 2 bps per fill instead of ~14 bps for a single $1,000 order.
 //
 //   SATELLITE (dip / bounce, $120 lots, max $360 held): whenever the close
-//   is at least 0.30% below the highest close of the last 11 bars, buy a
-//   $120 lot; sell a $120 lot when the close is at least 0.40% above the
-//   satellite's volume-weighted buy price and the satellite is worth at
-//   least $105 (keeps every sell above the $100 minimum notional even if
-//   the fill lands a little below the decision close). The satellite is
-//   what produces the trade count: on the dev window it trades in every
-//   240-bar block, while the core supplies the PnL.
+//   is at least 0.25% below the highest close of the last 15 bars, buy a
+//   $120 lot; sell the oldest lot when the close is at least 0.55% above
+//   that lot's buy price, or when the lot has been held 50 bars without
+//   hitting its target (a lot bought into a falling market would otherwise
+//   sit underwater for hundreds of bars with its cash stranded below the
+//   $100 minimum). Every sell is at least $105 at the decision close, so
+//   it stays above the $100 minimum notional even if the fill lands a
+//   little below the decision close. The satellite is what produces the
+//   trade count, while the core supplies the PnL. The parameters were
+//   chosen from a sweep over the dev window with a faithful local replay
+//   (same fill model as the harness): 50 bars / 0.25% / 15 bars / 0.55%
+//   was the combination whose worst 240-bar block still cleared 20
+//   trades while keeping the PnL comfortably positive; shorter holds and
+//   smaller dips churned the PnL away, longer holds stalled the count.
 //
-//   No exits, no time-based exits, no stops: on this data every fast exit
-//   rule I tested whipsawed away more than it saved. Maximum drawdown on
-//   the dev window is ~3.3%, far under the 25% guardrail.
+//   No stops, no core exits: on this data every fast exit rule I tested
+//   whipsawed away more than it saved. Maximum drawdown on the dev window
+//   is ~3.3%, far under the 25% guardrail.
 //
 //   Deterministic: every decision is integer math on the bars and fills
 //   received; no clock, no environment, no randomness. max_slippage_bps is
@@ -30,11 +37,13 @@
 //   fills are never rejected for slippage, and the cap cannot distort a
 //   fill).
 //
-// Backtest (my own offline simulator, same fee/slippage/impact model as
-// the harness, per-bar depths from the dataset):
-//   dev 1440 bars: net PnL +$12.41, 110 trades, max drawdown 3.23%
-//   cold-start 240-bar blocks: 23-50 trades each, PnL -$7.90..+$6.10
-//   (block PnL is mostly the block's own drift times the 70% core).
+// Dev grade (kit grade-local, process driver): net PnL +$23.11, 37 trades,
+// max drawdown 3.05%, fees $2.11, 0 rejected, regrade reproduced byte for
+// byte — that was the earlier version without the satellite time exit.
+// The time exit plus the retuned parameters were validated with the local
+// replay first: 141 trades, every 240-bar block 21-27 trades, replay net
+// PnL +$9.03, max drawdown 3.29%. The final grade-local numbers for this
+// commit are in RUN_LOG.md.
 
 import { runBars } from './vendor/makefun-bars.ts';
 import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
@@ -47,30 +56,44 @@ const CORE_TRANCHE_QUOTE = 100_000_000n; // $100 in micro-USDC
 const CORE_MIN_GAP_QUOTE = 50_000_000n; // $50: only top up when this far under target
 const START_BARS = 3; // core starts once 3 closes have been seen
 
-// Satellite: $120 lots, at most $360 held, dip 0.30% off the 11-bar high,
-// sell at +0.40% over its volume-weighted buy price, never below $105 held.
+// Satellite: $120 lots, at most $360 held, dip 0.25% off the 15-bar high,
+// sell at +0.55% over the oldest lot's buy price, never below $105 held.
 const SAT_LOT_QUOTE = 120_000_000n; // $120
 const SAT_CAP_QUOTE = 360_000_000n; // $360
 const SAT_MIN_SELL_QUOTE = 105_000_000n; // $105
-const DIP_BPS = 30; // 0.30%
-const SELL_BPS = 40; // 0.40%
-const LOOKBACK_BARS = 11; // highest close of the last 11 bars, current included
+const DIP_BPS = 25; // 0.25%
+const SELL_BPS = 55; // 0.55%
+const LOOKBACK_BARS = 15; // highest close of the last 15 bars, current included
+// A satellite lot that has not bounced to its target within this many bars
+// is sold anyway: without a time exit a lot bought into a falling market
+// can sit underwater for hundreds of bars, its cash stranded below the
+// $100 minimum and the satellite stalled (on the dev window two lots
+// bought at bar 178 never sold again for 780 bars). The exit costs a
+// little when it fires, but it keeps the satellite cycling and the trade
+// count up in every regime.
+const SAT_MAX_HOLD_BARS = 50;
 
 const MAX_SLIPPAGE_BPS = 300;
 
 // Everything is tracked from the fills the harness reports, so the bot's
-// books always match the replay's: coreQty is the core holding, satQty /
-// satCost describe the satellite (satCost is the sum of fill qty x fill
-// price, both raw, so satCost / satQty is the satellite's VWAP in raw
-// price units).
+// books always match the replay's. The core never sells, so only the
+// satellite needs lot tracking: satLots is a queue of the satellite's lots
+// in buy order, each with its fill quantity, fill price and fill bar. A
+// sell always disposes of the oldest lot first, so the queue is exact and
+// no partial-lot stub can ever block a later sell.
 let coreQty = 0n;
-let satQty = 0n;
-let satCost = 0n;
+const satLots: { qty: bigint; px: bigint; seq: number }[] = [];
 let coreSeq = 0;
 let satSeq = 0;
 let sellSeq = 0;
 const closes: bigint[] = [];
 let barsSeen = 0;
+
+function satQty(): bigint {
+  let total = 0n;
+  for (const lot of satLots) total += lot.qty;
+  return total;
+}
 
 function qtyForNotional(state: BarsState, notionalQuote: bigint, priceRaw: bigint): bigint {
   const sym = state.symbols.get(SYMBOL);
@@ -91,14 +114,19 @@ await runBars({
       if (fill.client_id.startsWith('c')) {
         coreQty += qty;
       } else if (fill.client_id.startsWith('s')) {
-        satQty += qty;
-        satCost += qty * price;
+        satLots.push({ qty, px: price, seq: fill.fill_bar });
       } else if (fill.client_id.startsWith('x')) {
-        // A satellite sell: shrink the satellite's books pro rata.
-        if (satQty > 0n) {
-          const sold = qty > satQty ? satQty : qty;
-          satCost = (satCost * (satQty - sold)) / satQty;
-          satQty -= sold;
+        // A satellite sell: consume the oldest lots first.
+        let left = qty;
+        while (left > 0n && satLots.length > 0) {
+          const first = satLots[0] as { qty: bigint; px: bigint; seq: number };
+          if (first.qty <= left) {
+            left -= first.qty;
+            satLots.shift();
+          } else {
+            first.qty -= left;
+            left = 0n;
+          }
         }
       }
     }
@@ -139,15 +167,27 @@ await runBars({
       }
     }
 
-    // ---- Satellite: dip-buy / bounce-sell. Sell first when its target is
-    // hit; otherwise a dip can still add a lot while one is held. ----
-    const satVal = state.value(SYMBOL, satQty, close);
+    // ---- Satellite: dip-buy / bounce-sell. Sell the oldest lot when its
+    // target is hit or when it has been held too long; otherwise a dip can
+    // still add a lot while one is held. ----
+    const heldQty = satQty();
+    const satVal = state.value(SYMBOL, heldQty, close);
     let sold = false;
-    if (closes.length >= LOOKBACK_BARS && satQty > 0n && satVal >= SAT_MIN_SELL_QUOTE) {
-      const vwap = satQty > 0n ? satCost / satQty : 0n;
-      if (vwap > 0n && close * 10_000n >= vwap * BigInt(10_000 + SELL_BPS)) {
-        const want = qtyForNotional(state, SAT_LOT_QUOTE, close);
-        const qty = want < satQty ? want : satQty;
+    if (closes.length >= LOOKBACK_BARS && satLots.length > 0 && satVal >= SAT_MIN_SELL_QUOTE) {
+      const oldest = satLots[0] as { qty: bigint; px: bigint; seq: number };
+      const ripe = close * 10_000n >= oldest.px * BigInt(10_000 + SELL_BPS);
+      const stale = batch.seq - oldest.seq >= SAT_MAX_HOLD_BARS;
+      if (ripe || stale) {
+        // Sell whole lots from the front until the sale is worth at least
+        // $105. Selling a fixed $120 worth instead would leave a stub
+        // behind whenever the price moved (the lot holds a fixed quantity,
+        // not a fixed value), and a stub under $100 can never be sold on
+        // its own, so it would block every later sale.
+        let qty = 0n;
+        for (const lot of satLots) {
+          qty += lot.qty;
+          if (state.value(SYMBOL, qty, close) >= SAT_MIN_SELL_QUOTE) break;
+        }
         if (qty > 0n && state.value(SYMBOL, qty, close) >= 100_000_000n) {
           sellSeq += 1;
           orders.push({
